@@ -69,9 +69,8 @@ def test_parse_docker_auth_config_error():
 
 
 def test_parse_docker_auth_config_empty_auths():
-    auth_config_str = '{"auths": {}}'
-    with pytest.raises(ValueError):
-        parse_docker_auth_config(auth_config_str)
+    """An explicit but empty ``auths`` map means 'no credentials configured'."""
+    assert parse_docker_auth_config('{"auths": {}}') == []
 
 
 def test_parse_docker_auth_all():

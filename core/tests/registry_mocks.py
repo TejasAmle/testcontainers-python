@@ -18,6 +18,7 @@ from contextlib import ExitStack, contextmanager
 from typing import Iterator, Optional
 from unittest.mock import MagicMock, patch
 
+import docker
 from docker.errors import ImageNotFound, NotFound
 
 from testcontainers.core.docker_client import DockerClient
@@ -27,6 +28,21 @@ def make_auth_config(registry: str, username: str, password: str) -> str:
     """Build a ``docker_auth_config`` JSON string for *registry*."""
     creds = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("utf-8")
     return json.dumps({"auths": {registry: {"auth": creds}}})
+
+
+def _build_mock_docker_client() -> MagicMock:
+    """Construct a Docker SDK mock constrained to the surface we actually use.
+
+    Using ``spec=docker.DockerClient`` keeps the mock honest: production code
+    that calls a non-existent SDK method will raise ``AttributeError`` rather
+    than silently returning a new ``MagicMock``.
+    """
+    mock_client = MagicMock(spec=docker.DockerClient)
+    # ``DockerClient.__init__`` writes session headers via ``client.api.headers``.
+    # ``api`` isn't on the public ``DockerClient`` spec, so attach it explicitly.
+    mock_client.api = MagicMock()
+    mock_client.api.headers = {}
+    return mock_client
 
 
 @contextmanager
@@ -51,7 +67,7 @@ def mock_docker_registry(
         :func:`make_auth_config`). When provided, it is applied for the duration
         of the context so ``DockerClient`` performs a registry login on init.
     """
-    mock_client = MagicMock()
+    mock_client = _build_mock_docker_client()
     if missing_image:
         mock_client.images.get.side_effect = ImageNotFound("missing")
         mock_client.images.pull.side_effect = NotFound("missing")

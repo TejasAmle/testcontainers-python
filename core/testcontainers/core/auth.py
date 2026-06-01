@@ -31,7 +31,9 @@ def process_docker_auth_config_encoded(auth_config_dict: dict[str, dict[str, dic
 
     auths = auth_config_dict.get("auths")
     if not auths:
-        raise KeyError("No auths found in the docker auth config")
+        # An explicit but empty ``auths`` map means "no credentials configured".
+        # Treat it the same as a missing key so callers don't fail to start.
+        return auth_info
 
     for registry, auth in auths.items():
         auth_str = str(auth.get("auth"))

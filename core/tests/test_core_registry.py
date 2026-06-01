@@ -55,10 +55,14 @@ def test_missing_on_private_registry_raises_not_found(image, tag, username, pass
     registry_url = "localhost:5000"
     auth_config = make_auth_config(registry_url, username, password)
 
-    with mock_docker_registry(missing_image=True, auth_config=auth_config):
+    with mock_docker_registry(missing_image=True, auth_config=auth_config) as mock_client:
         client = DockerClient()
         with pytest.raises(NotFound):
             client.create(f"{registry_url}/{image}:{tag}")
+
+    full_image = f"{registry_url}/{image}:{tag}"
+    mock_client.images.get.assert_called_once_with(full_image)
+    mock_client.images.pull.assert_called_once_with(full_image)
 
 
 @pytest.mark.parametrize(
@@ -79,6 +83,8 @@ def test_pull_from_private_registry_creates_container(image, tag, username, pass
         client = DockerClient()
         container = client.create(full_image)
 
+    # Auth config was honored at client init.
+    mock_client.login.assert_called_once_with(registry=registry_url, username=username, password=password)
     # Image was not cached locally, so it must be pulled from the registry...
     mock_client.images.pull.assert_called_once_with(full_image)
     # ...and the container is then created from it.
