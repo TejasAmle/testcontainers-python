@@ -68,6 +68,12 @@ def test_parse_docker_auth_config_error():
         parse_docker_auth_config(auth_config_str)
 
 
+def test_parse_docker_auth_config_empty_auths():
+    auth_config_str = '{"auths": {}}'
+    with pytest.raises(ValueError):
+        parse_docker_auth_config(auth_config_str)
+
+
 def test_parse_docker_auth_all():
     test_dict = {
         "auths": {

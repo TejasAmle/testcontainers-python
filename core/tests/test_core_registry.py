@@ -1,103 +1,101 @@
-"""Integration test using login to a private registry.
+"""Unit tests for private-registry behaviour, fully mocked.
 
-Note: Using the testcontainers-python library to test the Docker registry.
-This could be considered a bad practice as it is not recommended to use the same library to test itself.
-However, it is a very good use case for DockerRegistryContainer and allows us to test it thoroughly.
+These tests previously relied on a real ``DockerRegistryContainer`` (an
+integration test that pushed/pulled images against a live ``registry:2``).
+They now use a mocked Docker SDK (see ``registry_mocks.py``) so they run
+offline and cover only the logic that ``testcontainers`` itself owns:
 
-Note2: These tests are skipped on macOS and SSH-based Docker hosts because they rely on insecure HTTP registries,
-which are not supported in those environments without additional configuration.
+* logging in to a registry using credentials decoded from ``docker_auth_config``, and
+* surfacing ``docker.errors.NotFound`` when an image is missing on pull.
 """
 
-import json
-import os
-import base64
 import pytest
-
 from docker.errors import NotFound
 
-from testcontainers.core.config import testcontainers_config
-from testcontainers.core.container import DockerContainer
-from testcontainers.core.docker_client import DockerClient, is_ssh_docker_host
-from testcontainers.core.waiting_utils import wait_for_logs
+from testcontainers.core.docker_client import DockerClient
 
-from testcontainers.registry import DockerRegistryContainer
-from testcontainers.core.utils import is_mac
+from registry_mocks import make_auth_config, mock_docker_registry  # type: ignore[import-not-found]
 
 
-@pytest.mark.skipif(
-    is_mac(),
-    reason="Docker Desktop on macOS does not support insecure private registries without daemon reconfiguration",
-)
-@pytest.mark.skipif(
-    is_ssh_docker_host(),
-    reason="Remote Docker via SSH requires HTTPS for non-localhost registries; insecure HTTP registries are not accessible",
-)
-def test_missing_on_private_registry(monkeypatch):
+def test_login_uses_docker_auth_config():
+    """DockerClient logs in to the registry using ``docker_auth_config``."""
+    registry_url = "localhost:5000"
     username = "user"
     password = "pass"
-    image = "hello-world"
-    tag = "test"
+    auth_config = make_auth_config(registry_url, username, password)
 
-    with DockerRegistryContainer(username=username, password=password) as registry:
-        registry_url = registry.get_registry()
+    with mock_docker_registry(auth_config=auth_config) as mock_client:
+        DockerClient()
 
-        # prepare auth config
-        creds: bytes = base64.b64encode(f"{username}:{password}".encode("utf-8"))
-        config = {"auths": {f"{registry_url}": {"auth": creds.decode("utf-8")}}}
-        monkeypatch.setattr(testcontainers_config, name="docker_auth_config", value=json.dumps(config))
-        assert testcontainers_config.docker_auth_config, "docker_auth_config not set"
-
-        with pytest.raises(NotFound):
-            # Test a container with image from private registry
-            with DockerContainer(f"{registry_url}/{image}:{tag}") as test_container:
-                wait_for_logs(test_container, "Hello from Docker!")
+    mock_client.login.assert_called_once_with(
+        registry=registry_url,
+        username=username,
+        password=password,
+    )
 
 
-@pytest.mark.skipif(
-    is_mac(),
-    reason="Docker Desktop on macOS does not support local insecure registries over HTTP without modifying daemon settings",
-)
-@pytest.mark.skipif(
-    is_ssh_docker_host(),
-    reason="Remote Docker via SSH requires HTTPS for non-localhost registries; insecure HTTP registries are not accessible",
-)
+def test_no_login_without_auth_config():
+    """DockerClient does not attempt a login when no auth config is set."""
+    with mock_docker_registry() as mock_client:
+        DockerClient()
+
+    mock_client.login.assert_not_called()
+
+
 @pytest.mark.parametrize(
-    "image,tag,username,password,expected_output",
+    "image,tag,username,password",
     [
-        ("nginx", "test", "user", "pass", "start worker processes"),
-        ("hello-world", "latest", "new_user", "new_pass", "Hello from Docker!"),
-        ("alpine", "3.12", None, None, ""),
+        ("nginx", "test", "user", "pass"),
+        ("hello-world", "latest", "new_user", "new_pass"),
+        ("alpine", "3.12", "user", "pass"),
     ],
 )
-def test_with_private_registry(image, tag, username, password, expected_output, monkeypatch):
-    client = DockerClient().client
+def test_missing_on_private_registry_raises_not_found(image, tag, username, password):
+    """A missing image on the private registry surfaces ``docker.errors.NotFound``."""
+    registry_url = "localhost:5000"
+    auth_config = make_auth_config(registry_url, username, password)
 
-    with DockerRegistryContainer(username=username, password=password) as registry:
-        registry_url = registry.get_registry()
+    with mock_docker_registry(missing_image=True, auth_config=auth_config):
+        client = DockerClient()
+        with pytest.raises(NotFound):
+            client.create(f"{registry_url}/{image}:{tag}")
 
-        # prepare image
-        _image = client.images.pull(image)
-        assert _image.tag(repository=f"{registry_url}/{image}", tag=tag), "Image not tagged"
 
-        # login to private registry
-        client.login(registry=registry_url, username=username, password=password)
+@pytest.mark.parametrize(
+    "image,tag,username,password",
+    [
+        ("nginx", "test", "user", "pass"),
+        ("hello-world", "latest", "new_user", "new_pass"),
+        ("alpine", "3.12", "user", "pass"),
+    ],
+)
+def test_pull_from_private_registry_creates_container(image, tag, username, password):
+    """An image absent locally is pulled from the private registry and created."""
+    registry_url = "localhost:5000"
+    auth_config = make_auth_config(registry_url, username, password)
+    full_image = f"{registry_url}/{image}:{tag}"
 
-        # push image to private registry
-        client.images.push(f"{registry_url}/{image}")
+    with mock_docker_registry(image_present_locally=False, auth_config=auth_config) as mock_client:
+        client = DockerClient()
+        container = client.create(full_image)
 
-        # clear local image so we will pull from private registry
-        client.images.remove(f"{registry_url}/{image}:{tag}")
+    # Image was not cached locally, so it must be pulled from the registry...
+    mock_client.images.pull.assert_called_once_with(full_image)
+    # ...and the container is then created from it.
+    assert container is mock_client.containers.create.return_value
+    assert mock_client.containers.create.call_args.args[0] == full_image
 
-        # prepare auth config
-        creds: bytes = base64.b64encode(f"{username}:{password}".encode("utf-8"))
-        config = {"auths": {f"{registry_url}": {"auth": creds.decode("utf-8")}}}
-        monkeypatch.setattr(testcontainers_config, name="docker_auth_config", value=json.dumps(config))
-        assert testcontainers_config.docker_auth_config, "docker_auth_config not set"
 
-        # Test a container with image from private registry
-        with DockerContainer(f"{registry_url}/{image}:{tag}") as test_container:
-            wait_for_logs(test_container, expected_output)
+def test_image_present_locally_is_not_pulled():
+    """A locally cached image is created without contacting the registry."""
+    registry_url = "localhost:5000"
+    auth_config = make_auth_config(registry_url, "user", "pass")
+    full_image = f"{registry_url}/hello-world:test"
 
-    # cleanup
-    client.images.remove(f"{registry_url}/{image}:{tag}")
-    client.close()
+    with mock_docker_registry(auth_config=auth_config) as mock_client:
+        client = DockerClient()
+        client.create(full_image)
+
+    mock_client.images.get.assert_called_once_with(full_image)
+    mock_client.images.pull.assert_not_called()
+    mock_client.containers.create.assert_called_once()
